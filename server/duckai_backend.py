@@ -327,6 +327,9 @@ class DuckAI:
         self.ua = ua
         self.timeout = timeout
         self.s = requests.Session()
+        self._active_response: requests.Response | None = None
+        self._response_lock = threading.Lock()
+        self._cancel_requested = threading.Event()
         self.s.headers.update({"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"})
         # Configure normalized proxy (including socks5h:// for remote DNS)
         http_p = normalize_proxy(os.getenv("HTTP_PROXY") or os.getenv("http_proxy"))
@@ -339,6 +342,42 @@ class DuckAI:
             })
         self.fe_version = _CACHED_FE_VERSION
         self.jsa = _CACHED_JSA
+
+    def _set_active_response(self, response: requests.Response) -> bool:
+        with self._response_lock:
+            if self._cancel_requested.is_set():
+                cancelled = True
+            else:
+                self._active_response = response
+                cancelled = False
+        if cancelled:
+            response.close()
+            return False
+        return True
+
+    def _close_active_response(self, response: requests.Response) -> None:
+        with self._response_lock:
+            if self._active_response is response:
+                self._active_response = None
+        try:
+            response.close()
+        except Exception:
+            pass
+
+    def cancel_active_stream(self) -> None:
+        """Request a best-effort read interruption; the worker closes its response."""
+        self._cancel_requested.set()
+        with self._response_lock:
+            response = self._active_response
+        if response is not None:
+            try:
+                # urllib3 >= 2.3 shuts down the read side without waiting for
+                # the buffered-reader lock held by the producer thread.
+                response.raw.shutdown()
+            except (AttributeError, OSError, ValueError):
+                # Already closed or no socket available: the worker retains
+                # ownership and the normal network timeout still applies.
+                pass
 
     def bootstrap(self) -> "DuckAI":
         r = self.s.get(BASE + "/", timeout=self.timeout)
@@ -445,14 +484,20 @@ class DuckAI:
             try:
                 test_r = self.chat(prompt, real_model, tools=tools, delegate_image=delegate_image)
                 if test_r.status_code == 200:
+                    if not self._set_active_response(test_r):
+                        return
                     r = test_r
                     _CACHED_TS = now
+                else:
+                    test_r.close()
             except Exception:
                 pass
 
         # 2. If cached proof was expired, proxy changed, or rejected, refresh via full handshake
         if r is None:
             for attempt in range(retries):
+                if self._cancel_requested.is_set():
+                    return
                 with _AUTH_LOCK:
                     self.bootstrap()
                     solved = self.solve(self.fetch_challenge())
@@ -461,37 +506,48 @@ class DuckAI:
                     _CACHED_JSA = self.jsa
                     _CACHED_TS = time.time()
                     _CACHED_PROXY_TAG = self.proxy_tag
+                if self._cancel_requested.is_set():
+                    return
                 r = self.chat(prompt, real_model, tools=tools, delegate_image=delegate_image)
+                if not self._set_active_response(r):
+                    return
                 if r.status_code == 200:
                     break
                 status = r.status_code
                 last = f"HTTP {r.status_code}: {r.text[:200]}"
+                self._close_active_response(r)
+                r = None
                 # Invalidate cache on failure
                 _CACHED_JSA = ""
                 time.sleep(1 + attempt * 2)
             else:
                 raise DuckAIError(f"chat failed after {retries} attempts: {last}", status=status)
 
-        for raw in r.iter_lines():
-            if not raw or not raw.startswith(b"data: "):
-                continue
-            chunk = raw[6:].decode("utf-8", "replace").strip()
-            if chunk in ("", "[DONE]", "[PING]") or chunk.startswith("[CHAT_TITLE:"):
-                continue
-            try:
-                ev = json.loads(chunk)
-            except json.JSONDecodeError:
-                continue
+        try:
+            for raw in r.iter_lines():
+                if self._cancel_requested.is_set():
+                    break
+                if not raw or not raw.startswith(b"data: "):
+                    continue
+                chunk = raw[6:].decode("utf-8", "replace").strip()
+                if chunk in ("", "[DONE]", "[PING]") or chunk.startswith("[CHAT_TITLE:"):
+                    continue
+                try:
+                    ev = json.loads(chunk)
+                except json.JSONDecodeError:
+                    continue
 
-            # Detect embedded mid-stream error frames (e.g. action: "error", type: "ERR_BN_LIMIT")
-            if ev.get("action") == "error":
-                err_status = ev.get("status") or 418
-                err_type = ev.get("type") or "UPSTREAM_ERROR"
-                # Invalidate cached challenge token
-                _CACHED_JSA = ""
-                raise DuckAIError(f"duck.ai stream error ({err_type})", status=err_status)
+                # Detect embedded mid-stream error frames (e.g. action: "error", type: "ERR_BN_LIMIT")
+                if ev.get("action") == "error":
+                    err_status = ev.get("status") or 418
+                    err_type = ev.get("type") or "UPSTREAM_ERROR"
+                    # Invalidate cached challenge token
+                    _CACHED_JSA = ""
+                    raise DuckAIError(f"duck.ai stream error ({err_type})", status=err_status)
 
-            yield ev
+                yield ev
+        finally:
+            self._close_active_response(r)
 
     def generate_image(self, prompt: str, model: str = "gpt-6-luna", retries: int = 4) -> bytes:
         """Generate one image. duck.ai has no /images endpoint - GPT Luna natively

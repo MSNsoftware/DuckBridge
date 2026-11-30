@@ -1,6 +1,6 @@
-from typing import List, Optional, Union, Dict, Any
+from typing import List, Optional, Union, Any
 from fastapi.responses import HTMLResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 import asyncio
 import time
 import json
@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 from dotenv import load_dotenv
 
-from duckai_backend import DuckAI, DuckAIError, SUPPORTED_MODELS, DEFAULT_MODEL, resolve_model, build_prompt, fetch_models, fetch_models_full, get_max_chars_for_model, _extract_text
+from duckai_backend import DuckAI, DuckAIError, SUPPORTED_MODELS, DEFAULT_MODEL, build_prompt, fetch_models_full, get_max_chars_for_model, _extract_text
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -47,7 +47,7 @@ _metrics_lock = threading.Lock()
 _started_at = time.time()
 # Image cache (in-memory, last 50)
 _image_cache: dict[str, bytes] = {}
-_image_cache_order: deque[str] = deque(maxlen=50)
+_image_cache_order: deque[str] = deque()
 # Serializes upstream calls - bursts trigger Duck.ai fraud 418 (d78d)
 _upstream_sem = asyncio.Semaphore(1)
 # Cooldown after 418/429 to avoid hammering
@@ -63,9 +63,6 @@ if not (os.path.isabs(node_bin) and os.path.exists(node_bin)) and shutil.which(n
     logger.warning("node is not on PATH — duck.ai challenge solver needs Node.js >= 18")
 
 # --- Open Local Access Auth Dependencies ---
-async def get_admin_key(authorization: Optional[str] = Header(None)):
-    return "ok"
-
 async def get_api_key(authorization: Optional[str] = Header(None)):
     # Local open access: accept any Bearer token or none (Chatbox, Cursor, Continue)
     return "ok"
@@ -215,11 +212,12 @@ async def embeddings(api_key: str = Depends(get_api_key)):
 # --- Chat Completion Endpoint ---
 async def _ask_serialized(prompt: str, model: str):
     global _cooldown_until
-    # Honor cooldown after 418/429
-    wait = _cooldown_until - time.time()
-    if wait > 0:
-        await asyncio.sleep(wait)
     async with _upstream_sem:
+        # Recheck after acquiring the slot: a queued request may have observed
+        # the cooldown before another request received a 418/429.
+        wait = _cooldown_until - time.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
         try:
             return await asyncio.to_thread(lambda: DuckAI().ask(prompt, model=model))
         except DuckAIError as e:
@@ -239,6 +237,38 @@ def format_duckai_error(e: Exception) -> tuple[str, str]:
     if "node" in msg.lower() and ("not found" in msg.lower() or "enoent" in msg.lower()):
         return "DEPENDENCY_ERROR", "Node.js executable was not found. Node.js 18+ is required to solve Duck.ai challenges."
     return "UPSTREAM_ERROR", f"Duck.ai error: {msg[:250]}"
+
+
+def _put_stream_item(loop, token_q: asyncio.Queue, item, stop_event: threading.Event) -> bool:
+    """Push to the async queue from a worker without leaving pending futures."""
+    while not stop_event.is_set():
+        posted = threading.Event()
+        inserted = []
+
+        def put_nowait():
+            if stop_event.is_set():
+                inserted.append(False)
+            else:
+                try:
+                    token_q.put_nowait(item)
+                    inserted.append(True)
+                except asyncio.QueueFull:
+                    inserted.append(False)
+            posted.set()
+
+        try:
+            loop.call_soon_threadsafe(put_nowait)
+        except RuntimeError:
+            return False
+
+        while not posted.wait(0.1):
+            if stop_event.is_set() or loop.is_closed():
+                return False
+        if inserted[0]:
+            return True
+        if stop_event.wait(0.01):
+            return False
+    return False
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
@@ -284,95 +314,113 @@ async def chat_completions(
             token_q = asyncio.Queue(maxsize=30)
             loop = asyncio.get_running_loop()
             sentinel = object()
-
-            # Ensure cooldown after 418/429
-            wait = _cooldown_until - time.time()
-            if wait > 0:
-                await asyncio.sleep(wait)
+            semaphore = _upstream_sem
+            client = DuckAI()
+            semaphore_acquired = False
+            worker_started = False
+            client_disconnected = False
 
             def producer():
+                global _cooldown_until
                 try:
-                    for token in DuckAI().stream(prompt, model=model):
+                    for token in client.stream(prompt, model=model):
                         if stop_event.is_set():
                             break
-                        asyncio.run_coroutine_threadsafe(token_q.put(token), loop).result(timeout=15)
+                        if not _put_stream_item(loop, token_q, token, stop_event):
+                            break
                 except Exception as ex:
+                    if getattr(ex, "status", None) in (418, 429):
+                        _cooldown_until = time.time() + 10
                     if not stop_event.is_set():
-                        asyncio.run_coroutine_threadsafe(token_q.put(ex), loop)
+                        _put_stream_item(loop, token_q, ex, stop_event)
                 finally:
-                    asyncio.run_coroutine_threadsafe(token_q.put(sentinel), loop)
+                    if not stop_event.is_set():
+                        _put_stream_item(loop, token_q, sentinel, stop_event)
+                    try:
+                        loop.call_soon_threadsafe(semaphore.release)
+                    except RuntimeError:
+                        pass
 
             stream_failed = False
-            async with _upstream_sem:
+            try:
+                await semaphore.acquire()
+                semaphore_acquired = True
+                wait = _cooldown_until - time.time()
+                if wait > 0:
+                    await asyncio.sleep(wait)
                 threading.Thread(target=producer, daemon=True).start()
+                worker_started = True
 
-                try:
-                    idle_time = 0.0
-                    while True:
-                        if await raw_request.is_disconnected():
-                            logger.info("Client disconnected; aborting duck.ai stream")
-                            stop_event.set()
-                            break
-                        try:
-                            item = await asyncio.wait_for(token_q.get(), timeout=0.8)
-                            idle_time = 0.0
-                        except asyncio.TimeoutError:
-                            idle_time += 0.8
-                            if idle_time >= 45.0:
-                                logger.warning("Stream idle timeout (45s silence); aborting duck.ai stream")
-                                stream_failed = True
-                                stop_event.set()
-                                err_msg = "Duck.ai upstream stream timed out after 45s of inactivity."
-                                with _metrics_lock:
-                                    _metrics["total"] += 1
-                                    _metrics["errors"] += 1
-                                    _metrics["last_error"] = err_msg
-                                err = {"choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "error"}], "error": err_msg}
-                                yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
-                                break
-                            continue
-                        if item is sentinel:
-                            break
-                        if isinstance(item, Exception):
+                idle_time = 0.0
+                while True:
+                    if await raw_request.is_disconnected():
+                        logger.info("Client disconnected; aborting duck.ai stream")
+                        client_disconnected = True
+                        stop_event.set()
+                        break
+                    try:
+                        item = await asyncio.wait_for(token_q.get(), timeout=0.8)
+                        idle_time = 0.0
+                    except asyncio.TimeoutError:
+                        idle_time += 0.8
+                        if idle_time >= 45.0:
+                            logger.warning("Stream idle timeout (45s silence); aborting duck.ai stream")
                             stream_failed = True
-                            if getattr(item, "status", None) in (418, 429):
-                                _cooldown_until = time.time() + 10
-                            err_type, friendly_msg = format_duckai_error(item)
-                            logger.warning("duck.ai stream error [%s]: %s", err_type, item)
+                            stop_event.set()
+                            err_msg = "Duck.ai upstream stream timed out after 45s of inactivity."
                             with _metrics_lock:
                                 _metrics["total"] += 1
                                 _metrics["errors"] += 1
-                                _metrics["upstream_errors"] += 1
-                                _metrics["last_error"] = friendly_msg
-                            err = {"choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "error"}], "error": friendly_msg}
+                                _metrics["last_error"] = err_msg
+                            err = {"choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "error"}], "error": err_msg}
                             yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
                             break
-                        chunk = {
-                            "id": f"chatcmpl-{int(time.time())}",
-                            "object": "chat.completion.chunk",
-                            "created": int(time.time()),
-                            "model": model,
-                            "choices": [{"index": 0, "delta": {"content": item}, "finish_reason": None}],
-                        }
-                        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-                    if not stream_failed and not stop_event.is_set():
-                        # Standard OpenAI SSE: emit terminal chunk with finish_reason: "stop" and delta: {}
-                        stop_chunk = {
-                            "id": f"chatcmpl-{int(time.time())}",
-                            "object": "chat.completion.chunk",
-                            "created": int(time.time()),
-                            "model": model,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        }
-                        yield f"data: {json.dumps(stop_chunk, ensure_ascii=False)}\n\n"
+                        continue
+                    if item is sentinel:
+                        break
+                    if isinstance(item, Exception):
+                        stream_failed = True
+                        if getattr(item, "status", None) in (418, 429):
+                            _cooldown_until = time.time() + 10
+                        err_type, friendly_msg = format_duckai_error(item)
+                        logger.warning("duck.ai stream error [%s]: %s", err_type, item)
                         with _metrics_lock:
                             _metrics["total"] += 1
-                            _metrics["success"] += 1
-                            _metrics["latencies"].append(time.time() - t0)
-                finally:
-                    stop_event.set()
-                if not stream_failed:
-                    yield "data: [DONE]\n\n"
+                            _metrics["errors"] += 1
+                            _metrics["upstream_errors"] += 1
+                            _metrics["last_error"] = friendly_msg
+                        err = {"choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "error"}], "error": friendly_msg}
+                        yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
+                        break
+                    chunk = {
+                        "id": f"chatcmpl-{int(time.time())}",
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {"content": item}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                if not stream_failed and not stop_event.is_set():
+                    # Standard OpenAI SSE: emit terminal chunk with finish_reason: "stop" and delta: {}
+                    stop_chunk = {
+                        "id": f"chatcmpl-{int(time.time())}",
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    }
+                    yield f"data: {json.dumps(stop_chunk, ensure_ascii=False)}\n\n"
+                    with _metrics_lock:
+                        _metrics["total"] += 1
+                        _metrics["success"] += 1
+                        _metrics["latencies"].append(time.time() - t0)
+            finally:
+                stop_event.set()
+                client.cancel_active_stream()
+                if semaphore_acquired and not worker_started:
+                    semaphore.release()
+            if not stream_failed and not client_disconnected:
+                yield "data: [DONE]\n\n"
 
         return StreamingResponse(duckai_streamer(), media_type="text/event-stream")
     else:

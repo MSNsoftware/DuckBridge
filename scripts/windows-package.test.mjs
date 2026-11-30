@@ -24,23 +24,26 @@ test("runtime and installed server dependencies are bundled as Tauri resources",
 });
 
 test("release workflow builds Windows only", () => {
-  assert.match(workflow, /^  build-windows:\s*\n    runs-on: windows-latest$/m);
+  const windowsJob = workflow.match(/\n  build-windows:\r?\n([\s\S]*?)(?=\n  [\w-]+:|$)/)?.[1] || "";
+  assert.match(windowsJob, /^    runs-on: windows-latest$/m);
   assert.doesNotMatch(workflow, /^  build-linux:/m);
   assert.doesNotMatch(workflow, /bundle\/\*\*\/\*\.(?:AppImage|deb)/);
   assert.match(workflow, /needs:\s*\[build-windows\]/);
   assert.match(workflow, /run: npm run prepare:windows-runtime/);
 });
 
-test("active app manifests use version 0.1.8", () => {
+test("active app manifests agree on a stable release version", () => {
   const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const lockJson = JSON.parse(readFileSync(new URL("../package-lock.json", import.meta.url), "utf8"));
   const cargoToml = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
   const cargoLock = readFileSync(new URL("../src-tauri/Cargo.lock", import.meta.url), "utf8");
 
-  assert.equal(packageJson.version, "0.1.8");
-  assert.equal(lockJson.version, "0.1.8");
-  assert.equal(lockJson.packages[""].version, "0.1.8");
-  assert.equal(tauri.version, "0.1.8");
-  assert.match(cargoToml, /^version = "0\.1\.8"$/m);
-  assert.match(cargoLock, /\[\[package\]\]\r?\nname = "duckbridge-desktop"\r?\nversion = "0\.1\.8"/);
+  const version = packageJson.version;
+  assert.match(version, /^\d+\.\d+\.\d+$/);
+  assert.equal(lockJson.version, version);
+  assert.equal(lockJson.packages[""].version, version);
+  assert.equal(tauri.version, version);
+  const escapedVersion = version.replaceAll(".", "\\.");
+  assert.match(cargoToml, new RegExp(`^version = "${escapedVersion}"\\r?$`, "m"));
+  assert.match(cargoLock, new RegExp(`\\[\\[package\\]\\]\\r?\\nname = "duckbridge-desktop"\\r?\\nversion = "${escapedVersion}"`));
 });

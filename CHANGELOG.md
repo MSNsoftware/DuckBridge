@@ -4,6 +4,58 @@
 
 ---
 
+## [0.1.9] - 2026-11-30
+
+<div dir="rtl">
+
+### تغییرات نسبت به آخرین انتشار عمومی `0.1.7`
+
+#### بهبودها
+- نصب‌کننده‌های مستقل Windows x64 با فرمت EXE و MSI، همراه با Python، Node.js، `jsdom` و نصب‌کنندهٔ آفلاین WebView2؛ بدون نصب وابستگی هنگام اجرای برنامه.
+- انتقال راه‌اندازی و ری‌استارت سرور به پس‌زمینه و نمایش وضعیت و خطاهای شروع؛ اعلام آمادگی فقط پس از پاسخ موفق بررسی سلامت.
+- ادغام واکشی‌های هم‌زمان فهرست مدل‌ها و حفظ سلامت/متریک مستقل از واکشی کند کاتالوگ.
+
+#### رفع ایرادها
+- لغو استریم، حلقهٔ رویداد سرور را مسدود نمی‌کند؛ صف محدود و پاسخ بالادستی در پایان worker پاک می‌شوند و ظرفیت یک درخواست هم‌زمان تا پایان واقعی آن حفظ می‌شود.
+- رعایت cooldown پس از انتظار در صف و اصلاح خروج FIFO تصویر تا نگهداری دقیق ۵۰ تصویر آخر.
+- اصلاح اتصال محلی هنگام گوش دادن روی همهٔ آدرس‌ها یا فعال بودن پروکسی سیستم، و جلوگیری از بازنویسی وضعیت توسط درخواست قدیمی یا راه‌اندازی لغوشده.
+- رفع شکست بیلد ویندوز با پایان‌خط CRLF؛ انتشار خودکار نسخهٔ جدید از شاخهٔ `main` با بررسی یادداشت‌های دوزبانه، امضای updater و فایل SHA-256.
+- حذف importها، helper و تصویر بلااستفاده، و SDK پایتونی OpenAI و وابستگی‌های اختصاصی آن از بستهٔ سرور.
+
+**ارتقا:** از منوی Tray خارج شوید و همان نوع نصب‌کنندهٔ قبلی (EXE یا MSI) را اجرا کنید؛ شناسهٔ نصب و تنظیمات حفظ می‌شوند و حذف دستی لازم نیست. تغییرات بسته‌بندی `0.1.8` نیز در این انتشار قرار دارند، چون آن نسخه Release عمومی نداشت.
+
+**محدودیت شناخته‌شده:** در ویندوز، پس از لغو استریم با اتصال شبکهٔ متوقف‌شده، درخواست بعدی ممکن است تا پایان مهلت خواندن شبکه منتظر بماند؛ بررسی سلامت و رابط برنامه پاسخ‌گو می‌مانند.
+
+[مشاهدهٔ همهٔ تغییرات](https://github.com/MSNsoftware/DuckBridge/compare/v0.1.7...v0.1.9)
+
+</div>
+
+<div dir="ltr">
+
+### Changes since the last public release, `0.1.7`
+
+#### Changed
+- Ship self-contained Windows x64 EXE and MSI installers with Python, Node.js, `jsdom`, and offline WebView2; no dependency installation at application startup.
+- Move server startup/restart off the UI thread, surface progress/errors, and report readiness only after a successful health check.
+- Coalesce concurrent model-catalog refreshes and keep health/metrics polling independent of slow catalog responses.
+
+#### Fixed
+- Stream cancellation keeps the server event loop responsive; the worker closes its bounded-queue and upstream response resources while retaining the single-upstream-call limit until it exits.
+- Recheck cooldown after queueing and keep the newest 50 cached images in FIFO order.
+- Fix local connections with wildcard bind addresses or system proxies; prevent stale requests and cancelled startup attempts from overwriting current state.
+- Fix Windows release checks with CRLF line endings; automatically publish new versions pushed to `main` with validated bilingual notes, updater signatures, and SHA-256 checksums.
+- Remove unused imports, a helper and image asset, and the unused OpenAI Python SDK and its dedicated dependencies from the server bundle.
+
+**Upgrade:** Quit from the tray and run the same installer type as before (EXE or MSI). Installation identity and settings are preserved; manual uninstallation is unnecessary. This release also includes the `0.1.8` packaging changes because that version had no public release.
+
+**Known limitation:** On Windows, cancelling a stream with a stalled network connection may leave the next upstream request waiting until the network read timeout. Health checks and the application interface remain responsive.
+
+[Full changelog](https://github.com/MSNsoftware/DuckBridge/compare/v0.1.7...v0.1.9)
+
+</div>
+
+---
+
 ## [0.1.8] - 2026-11-30
 
 <div dir="rtl">

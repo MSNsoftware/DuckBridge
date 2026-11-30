@@ -115,7 +115,7 @@
 ### به‌روزرسانی نصب قبلی
 
 1. از منوی آیکون DuckBridge کنار ساعت ویندوز، **Quit** را بزنید تا برنامه و سرور بسته شوند.
-2. اگر قبلاً با فایل `.exe` نصب کرده‌اید، فایل `DuckBridge_0.1.8_x64-setup.exe` را اجرا کنید. برای نصب قبلی با `.msi`، فایل MSI نسخهٔ جدید را اجرا کنید.
+2. اگر قبلاً با فایل `.exe` نصب کرده‌اید، فایل `DuckBridge_0.1.9_x64-setup.exe` را اجرا کنید. برای نصب قبلی با `.msi`، فایل MSI نسخهٔ جدید را اجرا کنید.
 3. مسیر نصب قبلی را نگه دارید و گزینهٔ ارتقا/حذف نسخهٔ قبلی را، اگر ست‌آپ نمایش داد، تأیید کنید. نیازی به حذف دستی برنامه نیست؛ ست‌آپ نسخهٔ قبلی را جایگزین می‌کند و تنظیمات برنامه حفظ می‌شوند.
 
 ### ۲. اجرا و اتصال
@@ -283,6 +283,8 @@ npm run tauri build
 
 دستور آماده‌سازی، Python `3.13.17` و Node.js `24.22.3` و وابستگی‌های سرور را برای قرار گرفتن داخل ست‌آپ دریافت و بررسی می‌کند. ساخت نسخهٔ امضاشده برای به‌روزرسانی خودکار در GitHub Actions با کلیدهای انتشار مخزن انجام می‌شود.
 
+برای انتشار، نسخهٔ جدید را در `package.json`، `package-lock.json`، `src-tauri/Cargo.toml`، `src-tauri/Cargo.lock` و `src-tauri/tauri.conf.json` هماهنگ کنید و بخش همان نسخه را با توضیحات فارسی و انگلیسی به `CHANGELOG.md` اضافه کنید. پوش به `main` به‌صورت خودکار تست‌ها و بیلد Windows x64 را اجرا می‌کند و پس از موفقیت، تگ نسخه و Release شامل EXE، MSI، امضاهای updater و `SHA256SUMS.txt` را می‌سازد. نسخهٔ منتشرشده دوباره منتشر نمی‌شود؛ برای انتشار بعدی نسخه را افزایش دهید. اجرای دستی روی `main` و پوش تگ `vX.Y.Z` نیز پشتیبانی می‌شوند.
+
 ---
 
 ## ⚠️ نکات و محدودیت‌ها
@@ -403,7 +405,7 @@ Download the latest prebuilt package from the [GitHub Releases](https://github.c
 ### Upgrade an existing installation
 
 1. Choose **Quit** from DuckBridge's Windows tray menu to close the app and its server.
-2. For an existing EXE installation, run `DuckBridge_0.1.8_x64-setup.exe`. For an existing MSI installation, use the new MSI.
+2. For an existing EXE installation, run `DuckBridge_0.1.9_x64-setup.exe`. For an existing MSI installation, use the new MSI.
 3. Keep the existing install location and confirm upgrading/removing the older version if prompted. The installer replaces it and preserves app settings; manual uninstallation is unnecessary.
 
 ### 2. Run and Connect
@@ -496,6 +498,8 @@ npm run tauri build
 ```
 
 Runtime preparation downloads and validates embedded Python `3.13.17`, Node.js `24.22.3`, and the server dependencies. Installers are written to `src-tauri/target/release/bundle/`. GitHub Actions builds signed updater artifacts using the repository's release secrets.
+
+To release, synchronize the new version in `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`, then add Persian and English notes for that version to `CHANGELOG.md`. A push to `main` automatically runs tests and builds Windows x64 installers. After success, it creates the version tag and a Release containing EXE, MSI, updater signatures, and `SHA256SUMS.txt`. Published versions are skipped; increase the version for the next release. Manual runs on `main` and `vX.Y.Z` tag pushes are also supported.
 
 ---
 
