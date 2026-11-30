@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "./lib/ipc";
+import { localApiBase, LocalApiPoller } from "./lib/local-api";
 
 declare const __APP_VERSION__: string;
 
@@ -365,6 +366,10 @@ export default function App() {
   const [starting, setStarting] = useState(false);
   const [newProxy, setNewProxy] = useState("");
   const autoStartAttempted = useRef(false);
+  const apiPoller = useRef<LocalApiPoller | null>(null);
+  if (!apiPoller.current) apiPoller.current = new LocalApiPoller();
+  const loadSequence = useRef(0);
+  const pollingActive = useRef(true);
 
   // Settings draft state to eliminate keystroke disk I/O and polling overwrites
   const isEditingServerRef = useRef(false);
@@ -389,7 +394,7 @@ export default function App() {
     () => (chatMessages.length === 0 ? [{ role: "assistant" as const, content: t.initialChatGreeting }] : chatMessages),
     [chatMessages, t.initialChatGreeting]
   );
-  const baseUrl = `http://${settings.host}:${settings.port}`;
+  const baseUrl = localApiBase(settings.host, settings.port);
   const v1Url = `${baseUrl}/v1`;
 
   const showToast = useCallback((msg: string) => {
@@ -446,8 +451,11 @@ export default function App() {
   }, []);
 
   const loadAll = useCallback(async () => {
+    if (!pollingActive.current) return;
+    const sequence = ++loadSequence.current;
     try {
       const s = await invoke<Settings>("get_settings").catch(() => null);
+      if (!pollingActive.current || sequence !== loadSequence.current) return;
       if (s) {
         setSettings(s);
         if (!isEditingServerRef.current) {
@@ -457,43 +465,34 @@ export default function App() {
         applyTheme(s.theme);
         applyLang((s.language as any) || "en");
       }
-      setStatus(await invoke<boolean>("server_status").catch(() => false));
-      setLogs(await invoke<string[]>("get_logs").catch(() => []));
-      const b = s ? `http://${s.host}:${s.port}` : "http://127.0.0.1:8765";
-
-      try {
-        const m = await fetch(`${b}/v1/models`);
-        if (m.ok) {
-          const j = await m.json();
+      const isCurrent = () => pollingActive.current && sequence === loadSequence.current;
+      const statusAndLogs = Promise.all([
+        invoke<boolean>("server_status").catch(() => false).then(value => { if (isCurrent()) setStatus(value); }),
+        invoke<string[]>("get_logs").catch(() => []).then(value => { if (isCurrent()) setLogs(value); }),
+      ]);
+      const b = s ? localApiBase(s.host, s.port) : "http://127.0.0.1:8765";
+      const poller = apiPoller.current!;
+      poller.setBase(b);
+      // Each endpoint publishes independently; a slow catalog never blocks health.
+      void poller.poll<any>("/v1/models", j => {
           const list = (j.data || []).map((d: any) => ({ id: d.id, free: d.free !== false, name: d.name }));
           setModels(list);
-          if (list.length > 0 && !list.some((item: any) => item.id === selectedModel)) {
-            setSelectedModel(list[0].id);
-          }
-        }
-      } catch {
-        // server stopped or unreachable
-      }
-
-      try {
-        const met = await fetch(`${b}/metrics`);
-        setMetrics(met.ok ? await met.json() : null);
-        const hl = await fetch(`${b}/health`);
-        setHealth(hl.ok ? await hl.json() : null);
-      } catch {
-        setMetrics(null);
-        setHealth(null);
-      }
+          setSelectedModel(current => list.length > 0 && !list.some((item: any) => item.id === current) ? list[0].id : current);
+      });
+      void poller.poll("/metrics", setMetrics, () => setMetrics(null));
+      void poller.poll("/health", setHealth, () => setHealth(null));
+      await statusAndLogs;
     } catch (e) {
       // eslint-disable-next-line no-console
       console.error(e);
     }
-  }, [applyTheme, applyLang, selectedModel]);
+  }, [applyTheme, applyLang]);
 
   useEffect(() => {
+    pollingActive.current = true;
     loadAll().then(() => {
       invoke<Settings>("get_settings").then(async (s) => {
-        if (!s.autoStartServer || autoStartAttempted.current) return;
+        if (!pollingActive.current || !s.autoStartServer || autoStartAttempted.current) return;
         autoStartAttempted.current = true;
         setStarting(true);
         showToast(t.startingServer);
@@ -509,11 +508,18 @@ export default function App() {
       }).catch(() => {});
     });
     const id = setInterval(loadAll, 6000);
-    return () => clearInterval(id);
+    return () => {
+      pollingActive.current = false;
+      loadSequence.current++;
+      apiPoller.current?.cancel();
+      clearInterval(id);
+    };
   }, [loadAll, lang, showToast, t.running, t.startFailed, t.startingServer]);
 
   async function save(next: Settings) {
     const prev = settings;
+    loadSequence.current++;
+    apiPoller.current?.setBase(localApiBase(next.host, next.port));
     setSettings(next);
     applyTheme(next.theme);
     applyLang((next.language as any) || "en");

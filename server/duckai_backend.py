@@ -130,6 +130,8 @@ def get_max_chars_for_model(model: str | None) -> int:
 _MODELS_CACHE: list[str] | None = None
 _MODELS_CACHE_TS = 0.0
 _MODELS_FULL_CACHE: list[dict] | None = None
+_MODELS_RETRY_AT = 0.0
+_MODELS_LOCK = threading.Lock()
 
 def _parse_catalog(data) -> tuple[list[str], list[dict]]:
     ids: list[str] = []
@@ -155,24 +157,29 @@ def fetch_models(force: bool = False) -> list[str]:
 
 def fetch_models_full(force: bool = False) -> dict:
     """Fetch live model ids from duck.ai catalog; fall back to SUPPORTED_MODELS."""
-    global _MODELS_CACHE, _MODELS_CACHE_TS, _MODELS_FULL_CACHE
-    now = time.time()
-    if not force and _MODELS_CACHE and (now - _MODELS_CACHE_TS) < 300:
-        return {"ids": _MODELS_CACHE, "full": _MODELS_FULL_CACHE or [{"id": i, "name": i, "free": i in SUPPORTED_MODELS, "tiers": [], "provider": ""} for i in _MODELS_CACHE]}
-    try:
-        r = requests.get(BASE + "/duckchat/v1/models", headers={"User-Agent": UA, "Accept": "application/json"}, timeout=10)
-        if r.status_code == 200:
-            ids, full = _parse_catalog(r.json())
-            if ids:
-                _MODELS_CACHE = ids
-                _MODELS_FULL_CACHE = full
-                _MODELS_CACHE_TS = now
-                return {"ids": ids, "full": full}
-    except Exception:
-        pass
-    if _MODELS_CACHE:
-        return {"ids": _MODELS_CACHE, "full": _MODELS_FULL_CACHE or []}
-    return {"ids": list(SUPPORTED_MODELS), "full": [{"id": i, "name": i, "free": True, "tiers": ["free"], "provider": ""} for i in SUPPORTED_MODELS]}
+    global _MODELS_CACHE, _MODELS_CACHE_TS, _MODELS_FULL_CACHE, _MODELS_RETRY_AT
+    # Callers run this blocking function off the event loop. Recheck the cache
+    # after taking the lock so concurrent misses share the completed refresh.
+    with _MODELS_LOCK:
+        now = time.monotonic()
+        expired = not _MODELS_CACHE or now - _MODELS_CACHE_TS >= 300
+        if force or (expired and now >= _MODELS_RETRY_AT):
+            try:
+                with requests.get(BASE + "/duckchat/v1/models", headers={"User-Agent": UA, "Accept": "application/json"}, timeout=10) as response:
+                    if response.status_code == 200:
+                        ids, full = _parse_catalog(response.json())
+                        if ids:
+                            _MODELS_CACHE = ids
+                            _MODELS_FULL_CACHE = full
+                            _MODELS_CACHE_TS = time.monotonic()
+                            _MODELS_RETRY_AT = 0.0
+                            return {"ids": ids, "full": full}
+            except Exception:
+                pass
+            _MODELS_RETRY_AT = time.monotonic() + 15
+        if _MODELS_CACHE:
+            return {"ids": _MODELS_CACHE, "full": _MODELS_FULL_CACHE or [{"id": i, "name": i, "free": i in SUPPORTED_MODELS, "tiers": [], "provider": ""} for i in _MODELS_CACHE]}
+        return {"ids": list(SUPPORTED_MODELS), "full": [{"id": i, "name": i, "free": True, "tiers": ["free"], "provider": ""} for i in SUPPORTED_MODELS]}
 
 
 def resolve_model(model: str | None) -> str:
