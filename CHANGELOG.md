@@ -4,6 +4,34 @@
 
 ---
 
+## [0.1.8] - 2026-11-30
+
+<div dir="rtl">
+
+### نصب مستقل و راه‌اندازی پاسخ‌گو در ویندوز
+- قرار گرفتن Python، همهٔ وابستگی‌های سرور، Node.js و `jsdom` داخل ست‌آپ؛ بدون نصب پکیج هنگام اجرای برنامه.
+- همراه داشتن نصب‌کنندهٔ آفلاین WebView2 و ساخت بسته‌های Windows x64 با فرمت EXE و MSI.
+- انتقال عملیات راه‌اندازی و ری‌استارت سرور به پس‌زمینه برای جلوگیری از هنگ رابط کاربری؛ آماده اعلام شدن سرور فقط پس از پاسخ موفق بررسی سلامت.
+- نمایش وضعیت راه‌اندازی و خطاهای شروع خودکار، همراه با کنترل تلاش‌های هم‌زمان و لغوشدهٔ راه‌اندازی.
+- اصلاح بررسی سلامت سرور هنگام گوش دادن روی همهٔ آدرس‌ها یا فعال بودن پروکسی سیستم؛ جلوگیری از تغییر پورت توسط راه‌اندازی لغوشده و اولویت دادن به توقف نسبت به ری‌استارت در انتظار.
+- حفظ شناسهٔ نصب قبلی و تنظیمات برای ارتقا از نسخهٔ `0.1.7`؛ اجرای ست‌آپ جدید جایگزین حذف دستی است. پیش از ارتقا، از منوی Tray برنامه خارج شوید و همان نوع نصب‌کنندهٔ قبلی را اجرا کنید.
+
+</div>
+
+<div dir="ltr">
+
+### Self-contained Windows installation and responsive startup
+- Bundle embedded Python and all server packages, Node.js, and `jsdom`; remove package installation from application startup.
+- Include the offline WebView2 installer and build Windows x64 EXE/NSIS and MSI installers.
+- Move blocking startup/restart work off the UI thread and report the server ready only after its health check succeeds.
+- Surface automatic-start errors and startup progress; handle concurrent and cancelled startup attempts.
+- Fix local readiness with wildcard bind addresses and system proxies; prevent cancelled workers from changing the active port and let Stop cancel a pending restart.
+- Preserve the existing installation identity and settings when upgrading from `0.1.7`. Quit from the tray and run the same installer type as before; manual uninstallation is unnecessary.
+
+</div>
+
+---
+
 ## [0.1.7] - 2026-11-20
 
 <div dir="rtl">

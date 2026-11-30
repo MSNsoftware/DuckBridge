@@ -5,6 +5,9 @@ src-tauri/gen/
 server/__pycache__/
 server/.venv/
 server/node_modules/
+server/runtime/
+.runtime-cache/
+.superpowers/
 server/_challenge.js
 server/api_keys.db
 *.env

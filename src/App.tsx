@@ -38,6 +38,7 @@ const T = {
     sidefootLocalOnly: "Duck.ai · local only",
     running: "Running",
     stopped: "Stopped",
+    startingServer: "Starting server...",
     start: "Start server",
     stop: "Stop",
     restart: "Restart",
@@ -141,6 +142,7 @@ const T = {
     sidefootLocalOnly: "Duck.ai · فقط محلی",
     running: "در حال اجرا",
     stopped: "متوقف",
+    startingServer: "در حال راه‌اندازی سرور...",
     start: "شروع سرور",
     stop: "توقف",
     restart: "راه‌اندازی مجدد",
@@ -239,6 +241,15 @@ function localizeError(err: string | null | undefined, lang: "en" | "fa"): strin
   if (!err) return "";
   const s = String(err);
   if (lang === "fa") {
+    if (s.includes("Bundled Python runtime")) {
+      return "فایل‌های پایتون همراه برنامه پیدا یا بارگذاری نشدند. برنامه را دوباره نصب کنید.";
+    }
+    if (s.includes("Bundled Node.js") || s.includes("Bundled Node.js module")) {
+      return "فایل‌های Node.js همراه برنامه پیدا نشدند. برنامه را دوباره نصب کنید.";
+    }
+    if (s.includes("health check timed out")) {
+      return "سرور در مهلت تعیین‌شده آماده نشد. گزارش‌های سرور را برای جزئیات بررسی کنید.";
+    }
     if (s.includes("429") || s.includes("RATE_LIMIT") || s.toLowerCase().includes("rate limit") || s.includes("سقف مصرف")) {
       return "سقف مصرف روزانه داک‌داک‌گو روی این آی‌پی به پایان رسید (خطای ۴۲۹). لطفاً در تنظیمات پروکسی را فعال یا تغییر دهید.";
     }
@@ -246,7 +257,7 @@ function localizeError(err: string | null | undefined, lang: "en" | "fa"): strin
       return "سیستم امنیتی داک‌داک‌گو موقتاً درخواست را محدود کرد (خطای ۴۱۸). چند دقیقه صبر کنید یا پروکسی را تغییر دهید.";
     }
     if (s.toLowerCase().includes("jsdom")) {
-      return "ماژول jsdom برای Node.js نصب نیست. لطفاً دستور npm install را اجرا کنید.";
+      return "ماژول jsdom همراه برنامه پیدا نشد. برنامه را دوباره نصب کنید.";
     }
     if (s.toLowerCase().includes("node") && (s.toLowerCase().includes("not found") || s.toLowerCase().includes("enoent") || s.includes("محیط اجرایی"))) {
       return "محیط اجرایی Node.js یافت نشد. برای حل چالش امنیتی Duck.ai نیاز به نصب Node.js نسخه ۱۸ یا بالاتر است.";
@@ -260,6 +271,15 @@ function localizeError(err: string | null | undefined, lang: "en" | "fa"): strin
     return s;
   } else {
     // English
+    if (s.includes("Bundled Python runtime")) {
+      return "The bundled Python runtime is missing or incomplete. Reinstall DuckBridge.";
+    }
+    if (s.includes("Bundled Node.js")) {
+      return "The bundled Node.js runtime is missing or incomplete. Reinstall DuckBridge.";
+    }
+    if (s.includes("health check timed out")) {
+      return "The server did not become ready in time. Check the server logs for details.";
+    }
     if (s.includes("سقف مصرف") || s.includes("۴۲۹") || s.includes("RATE_LIMIT") || (s.includes("429") && !s.includes("Duck.ai daily"))) {
       return "Duck.ai daily rate limit reached for this IP (Error 429). Please configure or change proxy in settings.";
     }
@@ -267,7 +287,7 @@ function localizeError(err: string | null | undefined, lang: "en" | "fa"): strin
       return "Duck.ai bot protection triggered (Error 418). Please wait a few minutes or switch proxy.";
     }
     if (s.includes("ماژول jsdom")) {
-      return "Node.js module 'jsdom' is missing. Please run 'npm install' in the application directory.";
+      return "The bundled jsdom module is missing. Reinstall DuckBridge.";
     }
     if (s.includes("محیط اجرایی Node.js")) {
       return "Node.js executable was not found. Node.js 18+ is required to solve Duck.ai challenges.";
@@ -342,7 +362,9 @@ export default function App() {
   const [health, setHealth] = useState<any>(null);
   const [toast, setToast] = useState("");
   const [busy, setBusy] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [newProxy, setNewProxy] = useState("");
+  const autoStartAttempted = useRef(false);
 
   // Settings draft state to eliminate keystroke disk I/O and polling overwrites
   const isEditingServerRef = useRef(false);
@@ -470,15 +492,25 @@ export default function App() {
 
   useEffect(() => {
     loadAll().then(() => {
-      invoke<Settings>("get_settings")
-        .then((s) => {
-          if (s.autoStartServer) invoke("start_server").then(() => setTimeout(loadAll, 2500)).catch(() => {});
-        })
-        .catch(() => {});
+      invoke<Settings>("get_settings").then(async (s) => {
+        if (!s.autoStartServer || autoStartAttempted.current) return;
+        autoStartAttempted.current = true;
+        setStarting(true);
+        showToast(t.startingServer);
+        try {
+          await invoke("start_server");
+          showToast(t.running);
+        } catch (e: any) {
+          showToast(`${t.startFailed}: ${localizeError(String(e), lang)}`);
+        } finally {
+          setStarting(false);
+          setTimeout(loadAll, 900);
+        }
+      }).catch(() => {});
     });
     const id = setInterval(loadAll, 6000);
     return () => clearInterval(id);
-  }, [loadAll]);
+  }, [loadAll, lang, showToast, t.running, t.startFailed, t.startingServer]);
 
   async function save(next: Settings) {
     const prev = settings;
@@ -499,14 +531,18 @@ export default function App() {
 
   async function doStart() {
     setBusy(true);
+    setStarting(true);
+    showToast(t.startingServer);
     try {
       await invoke("start_server");
       showToast(t.running);
     } catch (e: any) {
-      showToast(`${t.startFailed}: ${e}`);
+      showToast(`${t.startFailed}: ${localizeError(String(e), lang)}`);
+    } finally {
+      setBusy(false);
+      setStarting(false);
+      setTimeout(loadAll, 900);
     }
-    setBusy(false);
-    setTimeout(loadAll, 1500);
   }
 
   async function doStop() {
@@ -523,6 +559,7 @@ export default function App() {
 
   async function doRestart() {
     setBusy(true);
+    setStarting(true);
     showToast(t.restartingServer);
     try {
       await invoke("restart_server");
@@ -531,6 +568,7 @@ export default function App() {
       showToast(`${t.startFailed}: ${e}`);
     } finally {
       setBusy(false);
+      setStarting(false);
       setTimeout(loadAll, 1200);
     }
   }
@@ -808,8 +846,8 @@ export default function App() {
 
         <div className="sidefoot">
           <div className="side-status">
-            <span className={`dot ${status ? "on" : "off"}`} />
-            <span>{status ? t.running : t.stopped}</span>
+            <span className={`dot ${starting ? "pending" : status ? "on" : "off"}`} />
+            <span>{starting ? t.startingServer : status ? t.running : t.stopped}</span>
             <span className="mono muted">
               {" "}
               {settings.host}:{settings.port}
@@ -818,19 +856,19 @@ export default function App() {
           <div className="side-actions">
             {!status ? (
               <>
-                <button className="btn primary sm" disabled={busy} onClick={doStart}>
-                  {t.start}
+                <button className="btn primary sm" disabled={busy || starting} onClick={doStart}>
+                  {starting ? t.startingServer : t.start}
                 </button>
-                <button className="btn sm" disabled={busy} onClick={doRestart}>
+                <button className="btn sm" disabled={busy || starting} onClick={doRestart}>
                   {t.restart}
                 </button>
               </>
             ) : (
               <>
-                <button className="btn sm" disabled={busy} onClick={doStop}>
+                <button className="btn sm" disabled={busy || starting} onClick={doStop}>
                   {t.stop}
                 </button>
-                <button className="btn primary sm" disabled={busy} onClick={doRestart}>
+                <button className="btn primary sm" disabled={busy || starting} onClick={doRestart}>
                   {t.restart}
                 </button>
               </>

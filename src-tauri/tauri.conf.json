@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DuckBridge",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "identifier": "com.duckbridge.bridge",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -30,7 +30,7 @@
   "bundle": {
     "active": true,
     "createUpdaterArtifacts": true,
-    "targets": ["msi", "nsis", "appimage", "deb"],
+    "targets": ["msi", "nsis"],
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.icns", "icons/icon.ico"],
     "category": "DeveloperTool",
     "shortDescription": "Local Duck.ai API gateway",
@@ -43,16 +43,18 @@
       "../server/package-lock.json",
       "../server/requirements.txt",
       "../server/website.html",
-      "../server/.env.example"
+      "../server/.env.example",
+      "../server/runtime/python/",
+      "../server/runtime/node/",
+      "../server/node_modules/"
     ],
     "windows": {
       "certificateThumbprint": null,
       "digestAlgorithm": "sha256",
-      "timestampUrl": ""
-    },
-    "linux": {
-      "appimage": { "bundleMediaFramework": false },
-      "deb": { "depends": [] }
+      "timestampUrl": "",
+      "webviewInstallMode": { "type": "offlineInstaller" },
+      "nsis": { "installMode": "currentUser" },
+      "wix": { "upgradeCode": "fd33baa4-7b7d-516f-b33f-5ca6e0c295b5" }
     }
   },
   "plugins": {

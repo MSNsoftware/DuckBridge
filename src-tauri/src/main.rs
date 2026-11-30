@@ -72,26 +72,24 @@ fn assign_to_job(child: &Child) {
 
     static GLOBAL_JOB: OnceLock<usize> = OnceLock::new();
 
-    let job_handle = GLOBAL_JOB.get_or_init(|| {
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
-            if job.is_null() {
-                return 0;
-            }
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let ok = SetInformationJobObject(
-                job,
-                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                &info as *const _ as *const std::ffi::c_void,
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as DWORD,
-            );
-            if ok == 0 {
-                CloseHandle(job);
-                return 0;
-            }
-            job as usize
+    let job_handle = GLOBAL_JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if job.is_null() {
+            return 0;
         }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as DWORD,
+        );
+        if ok == 0 {
+            CloseHandle(job);
+            return 0;
+        }
+        job as usize
     });
 
     if *job_handle != 0 {
@@ -165,13 +163,54 @@ impl Default for AppSettings {
     }
 }
 
-#[allow(dead_code)]
+#[derive(Default)]
 struct ServerState {
     child: Option<Child>,
-    logs: Vec<String>,
+    starting: bool,
     explicitly_stopped: bool,
     restart_count: u32,
     last_restart: Option<std::time::Instant>,
+    start_attempt: u64,
+}
+
+impl ServerState {
+    fn begin_start_if_current(&mut self, generation: u64) -> Result<u64, String> {
+        if self.start_attempt != generation {
+            return Err("Server restart was cancelled by a newer request.".into());
+        }
+        Ok(self.begin_start())
+    }
+
+    fn with_current_start<T>(
+        &mut self,
+        attempt: u64,
+        action: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !self.starting || self.start_attempt != attempt || self.explicitly_stopped {
+            return Err("Server startup was cancelled.".into());
+        }
+        action(self)
+    }
+
+    fn begin_start(&mut self) -> u64 {
+        self.start_attempt = self.start_attempt.wrapping_add(1);
+        self.starting = true;
+        self.explicitly_stopped = false;
+        self.start_attempt
+    }
+
+    fn cancel_start(&mut self) {
+        self.start_attempt = self.start_attempt.wrapping_add(1);
+        self.starting = false;
+    }
+
+    fn finish_start(&mut self, attempt: u64) -> bool {
+        if !self.starting || self.start_attempt != attempt {
+            return false;
+        }
+        self.starting = false;
+        true
+    }
 }
 
 fn settings_path(app: &AppHandle) -> PathBuf {
@@ -186,21 +225,17 @@ fn settings_path(app: &AppHandle) -> PathBuf {
     }
 }
 
-/// Writable directory for everything the sidecar creates at runtime: the key
-/// database, the .env file, the challenge script and node_modules.
+/// Writable directory for sidecar runtime state and its generated .env file.
 ///
 /// The install directory cannot be used for this: an MSI install lands in
 /// "Program Files", which a normal user may not write to - the sidecar would
 /// die on startup and the API would never come up.
 fn data_dir(app: &AppHandle) -> PathBuf {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| {
-            dirs::data_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("duckbridge")
-        });
+    let dir = app.path().app_data_dir().unwrap_or_else(|_| {
+        dirs::data_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("duckbridge")
+    });
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -285,23 +320,74 @@ fn resolve_server_dir(candidates: &[PathBuf]) -> PathBuf {
         }
     }
     // Fallback: report the first candidate so the error names a real path.
-    candidates.first().cloned().unwrap_or_else(|| PathBuf::from("server"))
+    candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("server"))
 }
 
-fn find_python() -> String {
-    let mut candidates: Vec<String> = Vec::new();
+fn bundled_python_path(server_dir: &Path) -> PathBuf {
+    server_dir.join("runtime").join("python").join("python.exe")
+}
 
-    // 0. Portable bundled Python next to executable or server directory
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            for sub in &["python", "resources/python", "_up_/python", "_up_/resources/python"] {
-                let p = parent.join(sub).join(if cfg!(target_os = "windows") { "python.exe" } else { "bin/python3" });
-                if p.exists() {
-                    candidates.push(p.to_string_lossy().to_string());
-                }
+fn bundled_node_path(server_dir: &Path) -> PathBuf {
+    server_dir.join("runtime").join("node").join("node.exe")
+}
+
+fn require_runtime_file(path: &Path, name: &str) -> Result<PathBuf, String> {
+    if path.is_file() {
+        Ok(path.to_path_buf())
+    } else {
+        Err(format!(
+            "Bundled {name} was not found at {}",
+            path.display()
+        ))
+    }
+}
+
+async fn wait_for_health(base_url: &str, timeout: std::time::Duration) -> Result<(), String> {
+    let mut health_url = reqwest::Url::parse(&format!("{}/health", base_url.trim_end_matches('/')))
+        .map_err(|error| format!("Invalid server health URL: {error}"))?;
+    let loopback = match health_url.host_str() {
+        Some("0.0.0.0") => Some("127.0.0.1"),
+        Some("::" | "[::]") => Some("[::1]"),
+        _ => None,
+    };
+    if let Some(host) = loopback {
+        health_url
+            .set_host(Some(host))
+            .map_err(|error| format!("Invalid server health host: {error}"))?;
+    }
+    // This is a local readiness check, independent of the upstream proxy settings.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout.min(std::time::Duration::from_secs(1)))
+        .build()
+        .map_err(|error| format!("Could not create server health client: {error}"))?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_error: String;
+
+    loop {
+        match client.get(health_url.clone()).send().await {
+            Ok(response) if response.status().is_success() => return Ok(()),
+            Ok(response) => {
+                last_error = format!("health endpoint returned HTTP {}", response.status());
+            }
+            Err(error) => {
+                last_error = format!("health endpoint request failed: {error}");
             }
         }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!("Server health check timed out: {last_error}"));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250).min(deadline - now)).await;
     }
+}
+
+fn find_system_python() -> String {
+    let mut candidates: Vec<String> = Vec::new();
 
     #[cfg(target_os = "windows")]
     {
@@ -353,24 +439,23 @@ fn find_python() -> String {
         }
     }
 
-    // Pass 2: Find a python with pip available to install requirements
+    // Development fallback only. Runtime installs are never attempted here.
     for cand in &candidates {
-        if !cand.to_lowercase().contains("inkscape") && python_has_pip(cand) {
+        if !cand.to_lowercase().contains("inkscape")
+            && silent_command(cand).arg("--version").output().is_ok()
+        {
             return cand.clone();
         }
     }
 
-    // Fallback: any working python interpreter
-    for cand in &candidates {
-        if !cand.to_lowercase().contains("inkscape") && silent_command(cand).arg("--version").output().is_ok() {
-            return cand.clone();
-        }
+    if cfg!(target_os = "windows") {
+        "python".to_string()
+    } else {
+        "python3".to_string()
     }
-
-    if cfg!(target_os = "windows") { "python".to_string() } else { "python3".to_string() }
 }
 
-fn find_node() -> Option<String> {
+fn find_system_node() -> Option<String> {
     let mut candidates: Vec<String> = Vec::new();
 
     #[cfg(target_os = "windows")]
@@ -387,11 +472,17 @@ fn find_node() -> Option<String> {
 
         // 2. LocalAppData / User directory installs (NVM, Volta, fnm, Hermes)
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            let hermes = Path::new(&local_app_data).join("hermes").join("node").join("node.exe");
+            let hermes = Path::new(&local_app_data)
+                .join("hermes")
+                .join("node")
+                .join("node.exe");
             if hermes.exists() {
                 candidates.push(hermes.to_string_lossy().to_string());
             }
-            let programs = Path::new(&local_app_data).join("Programs").join("node").join("node.exe");
+            let programs = Path::new(&local_app_data)
+                .join("Programs")
+                .join("node")
+                .join("node.exe");
             if programs.exists() {
                 candidates.push(programs.to_string_lossy().to_string());
             }
@@ -415,7 +506,11 @@ fn find_node() -> Option<String> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        for p in &["/usr/local/bin/node", "/usr/bin/node", "/opt/homebrew/bin/node"] {
+        for p in &[
+            "/usr/local/bin/node",
+            "/usr/bin/node",
+            "/opt/homebrew/bin/node",
+        ] {
             if Path::new(p).exists() {
                 candidates.push((*p).into());
             }
@@ -437,14 +532,53 @@ fn find_node() -> Option<String> {
     None
 }
 
-fn python_has_pip(python: &str) -> bool {
-    silent_command(python)
-        .args(["-m", "pip", "--version"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+fn resolve_python(server_dir: &Path) -> Result<String, String> {
+    let bundled = bundled_python_path(server_dir);
+    if bundled.is_file() {
+        let python = bundled.to_string_lossy().to_string();
+        if python_deps_ok(&python) {
+            return Ok(python);
+        }
+        return Err(format!(
+            "Bundled Python runtime is missing required packages at {}. Reinstall DuckBridge.",
+            bundled.display()
+        ));
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        let python = find_system_python();
+        if python_deps_ok(&python) {
+            return Ok(python);
+        }
+        return Err(format!(
+            "Development Python '{}' is missing the server packages. Install server/requirements.txt before starting the app.",
+            python
+        ));
+    }
+
+    #[cfg(not(debug_assertions))]
+    Err(format!(
+        "Bundled Python runtime is missing at {}. Reinstall DuckBridge.",
+        bundled.display()
+    ))
+}
+
+fn resolve_node(server_dir: &Path) -> Result<String, String> {
+    let bundled = bundled_node_path(server_dir);
+    if bundled.is_file() {
+        return Ok(bundled.to_string_lossy().to_string());
+    }
+
+    #[cfg(debug_assertions)]
+    if let Some(node) = find_system_node() {
+        return Ok(node);
+    }
+
+    Err(format!(
+        "Bundled Node.js runtime is missing at {}. Reinstall DuckBridge.",
+        bundled.display()
+    ))
 }
 
 /// First free TCP port at or after `preferred` (scans preferred..preferred+20).
@@ -485,73 +619,10 @@ fn python_deps_ok(python: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Install the sidecar's Python requirements when they are missing.
-///
-/// Without this the sidecar exits on the first line of `main.py` and the app
-/// shows a green "Running" dot while every request fails.
-fn ensure_python_deps(python: &str, server_dir: &Path) -> Result<(), String> {
-    if python_deps_ok(python) {
-        return Ok(());
-    }
-    let req = server_dir.join("requirements.txt");
-    push_log(format!(
-        "[{}] Python packages missing for '{}' - running pip install ...",
-        chrono::Local::now().format("%H:%M:%S"),
-        python
-    ));
-    // Try plain install, then --user (PEP 668 "externally managed" envs).
-    let attempts: Vec<Vec<&str>> = if req.exists() {
-        vec![
-            vec!["-m", "pip", "install", "-r", req.to_str().unwrap_or("requirements.txt")],
-            vec!["-m", "pip", "install", "--user", "-r", req.to_str().unwrap_or("requirements.txt")],
-        ]
-    } else {
-        vec![
-            vec!["-m", "pip", "install", "fastapi", "uvicorn", "requests", "python-dotenv", "pydantic", "pysocks"],
-            vec!["-m", "pip", "install", "--user", "fastapi", "uvicorn", "requests", "python-dotenv", "pydantic", "pysocks"],
-        ]
-    };
-    let mut last_err = String::new();
-    for args in attempts {
-        let out = silent_command(python)
-            .args(&args)
-            .current_dir(server_dir)
-            .output()
-            .map_err(|e| format!("pip could not be started: {}", e))?;
-        if out.status.success() {
-            push_log(format!(
-                "[{}] Python packages installed.",
-                chrono::Local::now().format("%H:%M:%S")
-            ));
-            if python_deps_ok(python) {
-                return Ok(());
-            }
-            last_err = "packages still not importable after install".to_string();
-        } else {
-            last_err = String::from_utf8_lossy(&out.stderr)
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .last()
-                .unwrap_or("pip install failed")
-                .to_string();
-        }
-    }
-    let manual = format!(
-        "{} -m pip install -r \"{}\"",
-        python,
-        req.display()
-    );
-    let msg = format!(
-        "Python packages are missing and could not be installed automatically ({}). Run this manually: {}",
-        last_err, manual
-    );
-    push_log(format!("[{}] {}", chrono::Local::now().format("%H:%M:%S"), msg));
-    Err(msg)
-}
-
 static LOGS: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
 fn logs_handle() -> Arc<Mutex<Vec<String>>> {
-    LOGS.get_or_init(|| Arc::new(Mutex::new(Vec::new()))).clone()
+    LOGS.get_or_init(|| Arc::new(Mutex::new(Vec::new())))
+        .clone()
 }
 
 fn push_log(s: String) {
@@ -582,7 +653,9 @@ fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(r: R, prefix: &'static s
             let mut l = logs.lock().unwrap();
             l.push(format!("[{}] {}", prefix, line));
             let len = l.len();
-            if len > 500 { l.drain(0..(len - 500)); }
+            if len > 500 {
+                l.drain(0..(len - 500));
+            }
         }
     });
 }
@@ -594,7 +667,10 @@ fn get_settings(app: AppHandle) -> AppSettings {
 
 fn write_server_dotenv(dir: &std::path::Path, s: &AppSettings) {
     let ignore = if s.require_api_keys { "False" } else { "True" };
-    let content = format!("IGNPRE_API_KEYS={}\nADMIN_TOKEN={}\nDATABASE_URL=\nPORT={}\nHOST={}\n", ignore, s.admin_token, s.port, s.host);
+    let content = format!(
+        "IGNPRE_API_KEYS={}\nADMIN_TOKEN={}\nDATABASE_URL=\nPORT={}\nHOST={}\n",
+        ignore, s.admin_token, s.port, s.host
+    );
     let _ = fs::write(dir.join(".env"), content);
 }
 
@@ -611,9 +687,36 @@ fn save_settings_cmd(app: AppHandle, settings: AppSettings) {
     write_server_dotenv(&dir, &settings);
 }
 
+fn spawn_background_start(app: AppHandle, state: Arc<Mutex<ServerState>>) {
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = do_start(&app, &state, None).await {
+            push_log(format!(
+                "[{}] Server startup failed: {}",
+                chrono::Local::now().format("%H:%M:%S"),
+                error
+            ));
+        }
+    });
+}
+
+fn spawn_background_restart(app: AppHandle, state: Arc<Mutex<ServerState>>) {
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = do_restart(&app, &state).await {
+            push_log(format!(
+                "[{}] Server restart failed: {}",
+                chrono::Local::now().format("%H:%M:%S"),
+                error
+            ));
+        }
+    });
+}
+
 #[tauri::command]
 fn server_status(app: AppHandle, state: tauri::State<'_, Arc<Mutex<ServerState>>>) -> bool {
     let mut st = state.lock().unwrap();
+    if st.starting {
+        return false;
+    }
     // `child.is_some()` is not enough: if the sidecar died (missing Python
     // deps, bad port, ...) the handle is still there and the UI would show a
     // green "Running" dot while every API call fails. Ask the OS instead.
@@ -645,8 +748,8 @@ fn server_status(app: AppHandle, state: tauri::State<'_, Arc<Mutex<ServerState>>
                         st.restart_count
                     ));
                     drop(st);
-                    let _ = do_start(&app, &state);
-                    return true;
+                    spawn_background_start(app.clone(), Arc::clone(state.inner()));
+                    return false;
                 }
             }
         }
@@ -702,14 +805,22 @@ async fn test_proxy(_app: AppHandle, url: String) -> Result<String, String> {
     match client.head(target).send().await {
         Ok(r) => {
             let elapsed = t0.elapsed().as_millis();
-            Ok(format!("OK (HTTP {} in {}ms)", r.status().as_u16(), elapsed))
+            Ok(format!(
+                "OK (HTTP {} in {}ms)",
+                r.status().as_u16(),
+                elapsed
+            ))
         }
         Err(_) => {
             // Fallback: try GET if HEAD was disallowed by cloudflare
             match client.get(target).send().await {
                 Ok(r) => {
                     let elapsed = t0.elapsed().as_millis();
-                    Ok(format!("OK (HTTP {} in {}ms)", r.status().as_u16(), elapsed))
+                    Ok(format!(
+                        "OK (HTTP {} in {}ms)",
+                        r.status().as_u16(),
+                        elapsed
+                    ))
                 }
                 Err(e) => Err(format!("Connection failed: {}", e)),
             }
@@ -717,133 +828,69 @@ async fn test_proxy(_app: AppHandle, url: String) -> Result<String, String> {
     }
 }
 
-fn do_stop(st_arc: &Arc<Mutex<ServerState>>) -> Result<(), String> {
+fn do_stop(st_arc: &Arc<Mutex<ServerState>>) -> Result<u64, String> {
     let mut st = st_arc.lock().unwrap();
     st.explicitly_stopped = true;
+    st.cancel_start();
     st.restart_count = 0;
     if let Some(mut child) = st.child.take() {
         let pid = child.id();
         let _ = child.kill();
         let _ = child.wait();
-        push_log(format!("[{}] Server stopped pid {}", chrono::Local::now().format("%H:%M:%S"), pid));
+        push_log(format!(
+            "[{}] Server stopped pid {}",
+            chrono::Local::now().format("%H:%M:%S"),
+            pid
+        ));
     }
-    Ok(())
+    Ok(st.start_attempt)
 }
 
-fn do_start(
+fn start_server_process(
     app: &AppHandle,
     state: &Arc<Mutex<ServerState>>,
-) -> Result<(), String> {
-    let mut st = state.lock().unwrap();
-    if st.child.is_some() {
-        return Ok(());
-    }
+    attempt: u64,
+) -> Result<(u32, String), String> {
     let server_dir = find_server_dir();
     if !is_server_dir(&server_dir) {
         let msg = format!(
             "Server folder not found. Looked in {:?}. The sidecar files (main.py, duckai_backend.py) are missing - reinstall the app.",
             server_dir
         );
-        push_log(format!("[{}] {}", chrono::Local::now().format("%H:%M:%S"), msg));
+        push_log(format!(
+            "[{}] {}",
+            chrono::Local::now().format("%H:%M:%S"),
+            msg
+        ));
         return Err(msg);
     }
 
-    // --- preflight -------------------------------------------------------
-    let python = find_python();
-    ensure_python_deps(&python, &server_dir)?;
-    let node_opt = find_node();
-    let node_bin = match &node_opt {
-        Some(p) => {
-            push_log(format!("[{}] Node.js located at '{}'", chrono::Local::now().format("%H:%M:%S"), p));
-            p.clone()
-        }
-        None => {
-            push_log(format!(
-                "[{}] Node.js was not found on PATH or standard locations - the duck.ai challenge solver needs Node.js 18+, so chat requests will fail until it is installed.",
-                chrono::Local::now().format("%H:%M:%S")
-            ));
-            "node".to_string()
-        }
-    };
-    // jsdom powers the duck.ai challenge solver. It is installed into the
-    // writable data directory (the install directory may be read-only) and
-    // exposed to node through NODE_PATH.
-    let data_dir = data_dir(app);
-    let jsdom_home = data_dir.join("node_modules");
-    let jsdom_present = server_dir.join("node_modules").join("jsdom").exists()
-        || jsdom_home.join("jsdom").exists();
-    if !jsdom_present {
-        push_log(format!("[{}] jsdom missing, running npm install ...", chrono::Local::now().format("%H:%M:%S")));
-        let pkg = data_dir.join("package.json");
-        if !pkg.exists() {
-            let _ = fs::write(
-                &pkg,
-                "{\n  \"name\": \"duckbridge-runtime\",\n  \"private\": true,\n  \"version\": \"0.0.0\",\n  \"dependencies\": { \"jsdom\": \"^30.1.3\" }\n}\n",
-            );
-        }
-        // Use npm located next to node if available
-        let mut npm = if let Some(ref nb) = node_opt {
-            let direct_npm = Path::new(nb).parent().map(|p| p.join("npm.cmd")).filter(|p| p.exists());
-            if let Some(p) = direct_npm {
-                let mut c = silent_command("cmd");
-                c.arg("/C").arg(p);
-                c
-            } else if cfg!(target_os = "windows") {
-                let mut c = silent_command("cmd");
-                c.arg("/C").arg("npm");
-                c
-            } else {
-                silent_command("npm")
-            }
-        } else if cfg!(target_os = "windows") {
-            let mut c = silent_command("cmd");
-            c.arg("/C").arg("npm");
-            c
-        } else {
-            silent_command("npm")
-        };
-        // Capture the output instead of inheriting it: a GUI-subsystem app has
-        // no console, and an inherited invalid handle makes npm fail instantly
-        // and silently - which left the sidecar without jsdom.
-        let out = npm
-            .arg("install")
-            .current_dir(&data_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output();
-        match out {
-            Ok(o) => {
-                if !o.status.success() {
-                    let msg = String::from_utf8_lossy(&o.stderr)
-                        .lines()
-                        .filter(|l| !l.trim().is_empty())
-                        .last()
-                        .unwrap_or("unknown error")
-                        .to_string();
-                    push_log(format!(
-                        "[{}] npm install failed: {}",
-                        chrono::Local::now().format("%H:%M:%S"),
-                        msg
-                    ));
-                }
-            }
-            Err(e) => push_log(format!(
-                "[{}] npm could not be started: {} (is Node.js installed?)",
-                chrono::Local::now().format("%H:%M:%S"),
-                e
-            )),
-        }
-        if !jsdom_home.join("jsdom").exists() {
-            push_log(format!(
-                "[{}] jsdom is still missing - the duck.ai challenge solver will fail. Install it manually with: npm --prefix \"{}\" install",
-                chrono::Local::now().format("%H:%M:%S"),
-                data_dir.display()
-            ));
-        }
+    push_log(format!(
+        "[{}] Checking bundled Python and Node.js runtimes...",
+        chrono::Local::now().format("%H:%M:%S")
+    ));
+    let python = resolve_python(&server_dir)?;
+    let node_bin = resolve_node(&server_dir)?;
+    let jsdom_home = server_dir.join("node_modules");
+    if !jsdom_home.join("jsdom").join("package.json").is_file() {
+        return Err(format!(
+            "Bundled Node.js module 'jsdom' is missing from {}. Reinstall DuckBridge.",
+            jsdom_home.display()
+        ));
     }
 
+    let data_dir = data_dir(app);
+    push_log(format!(
+        "[{}] Bundled runtimes validated; preparing FastAPI...",
+        chrono::Local::now().format("%H:%M:%S")
+    ));
+
     // --- port selection --------------------------------------------------
-    let mut settings = load_settings(app);
+    let mut settings = state
+        .lock()
+        .unwrap()
+        .with_current_start(attempt, |_| Ok(load_settings(app)))?;
+    let requested_port = settings.port;
     match pick_free_port(&settings.host, settings.port) {
         Some(port) => {
             if port != settings.port {
@@ -855,7 +902,6 @@ fn do_start(
                     port
                 ));
                 settings.port = port;
-                save_settings(app, &settings);
             }
         }
         None => {
@@ -865,17 +911,31 @@ fn do_start(
                 settings.port,
                 settings.port.saturating_add(20)
             );
-            push_log(format!("[{}] {}", chrono::Local::now().format("%H:%M:%S"), msg));
+            push_log(format!(
+                "[{}] {}",
+                chrono::Local::now().format("%H:%M:%S"),
+                msg
+            ));
             return Err(msg);
         }
     }
 
-    let ignore = if settings.require_api_keys { "False" } else { "True" };
-    write_server_dotenv(&data_dir, &settings);
+    let ignore = if settings.require_api_keys {
+        "False"
+    } else {
+        "True"
+    };
     let mut cmd = silent_command(&python);
-    cmd.arg("-m").arg("uvicorn").arg("main:app")
-        .arg("--host").arg(&settings.host)
-        .arg("--port").arg(settings.port.to_string())
+    cmd.arg("-B")
+        .arg("-m")
+        .arg("uvicorn")
+        .arg("main:app")
+        .arg("--app-dir")
+        .arg(&server_dir)
+        .arg("--host")
+        .arg(&settings.host)
+        .arg("--port")
+        .arg(settings.port.to_string())
         .current_dir(&server_dir)
         .env("HOST", &settings.host)
         .env("PORT", settings.port.to_string())
@@ -910,49 +970,189 @@ fn do_start(
                 .env("https_proxy", &proxy_url);
         }
     }
-    let mut child = cmd.spawn()
-        .map_err(|e| format!("Failed to spawn '{}' in {:?}: {}", python, server_dir, e))?;
-    #[cfg(windows)]
-    assign_to_job(&child);
-    let pid = child.id();
-    if let Some(out) = child.stdout.take() {
-        spawn_pipe_reader(out, "stdout");
-    }
-    if let Some(err) = child.stderr.take() {
-        spawn_pipe_reader(err, "stderr");
-    }
-    push_log(format!("[{}] Server starting pid {} via {} in {:?}", chrono::Local::now().format("%H:%M:%S"), pid, python, server_dir));
+
+    let mut st = state.lock().unwrap();
+    st.with_current_start(attempt, |st| {
+        if st.child.is_some() {
+            return Err("The backend process is already running.".into());
+        }
+        // Hold the generation guard through persistence and spawn so a cancelled
+        // worker cannot overwrite the active server's settings or .env file.
+        if settings.port != requested_port {
+            save_settings(app, &settings);
+        }
+        write_server_dotenv(&data_dir, &settings);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn '{}' in {:?}: {}", python, server_dir, e))?;
+        #[cfg(windows)]
+        assign_to_job(&child);
+        let pid = child.id();
+        if let Some(out) = child.stdout.take() {
+            spawn_pipe_reader(out, "stdout");
+        }
+        if let Some(err) = child.stderr.take() {
+            spawn_pipe_reader(err, "stderr");
+        }
+        push_log(format!(
+            "[{}] Server starting pid {} via {} in {:?}",
+            chrono::Local::now().format("%H:%M:%S"),
+            pid,
+            python,
+            server_dir
+        ));
+        push_log(format!(
+            "[{}] Server dir candidates: {:?}",
+            chrono::Local::now().format("%H:%M:%S"),
+            server_dir_candidates()
+        ));
+        st.child = Some(child);
+        Ok((pid, format!("http://{}:{}", settings.host, settings.port)))
+    })
+}
+
+async fn do_start(
+    app: &AppHandle,
+    state: &Arc<Mutex<ServerState>>,
+    expected_generation: Option<u64>,
+) -> Result<(), String> {
+    let attempt = {
+        let mut st = state.lock().unwrap();
+        if st.starting {
+            return Err("Server startup is already in progress.".into());
+        }
+        if st.child.is_some() {
+            return Ok(());
+        }
+        match expected_generation {
+            Some(generation) => st.begin_start_if_current(generation)?,
+            None => st.begin_start(),
+        }
+    };
     push_log(format!(
-        "[{}] Server dir candidates: {:?}",
-        chrono::Local::now().format("%H:%M:%S"),
-        server_dir_candidates()
+        "[{}] Server startup requested.",
+        chrono::Local::now().format("%H:%M:%S")
     ));
-    st.explicitly_stopped = false;
-    st.child = Some(child);
-    Ok(())
+
+    let app_for_worker = app.clone();
+    let state_for_worker = Arc::clone(state);
+    let worker_result = tauri::async_runtime::spawn_blocking(move || {
+        start_server_process(&app_for_worker, &state_for_worker, attempt)
+    })
+    .await;
+    let started = match worker_result {
+        Ok(result) => result,
+        Err(error) => {
+            let is_current_attempt = state.lock().unwrap().finish_start(attempt);
+            if is_current_attempt {
+                push_log(format!(
+                    "[{}] Server startup worker failed: {}",
+                    chrono::Local::now().format("%H:%M:%S"),
+                    error
+                ));
+            }
+            return Err(format!("Server startup worker failed: {error}"));
+        }
+    };
+
+    let (pid, base_url) = match started {
+        Ok(started) => started,
+        Err(error) => {
+            let is_current_attempt = state.lock().unwrap().finish_start(attempt);
+            if is_current_attempt {
+                push_log(format!(
+                    "[{}] Server startup failed: {}",
+                    chrono::Local::now().format("%H:%M:%S"),
+                    error
+                ));
+            }
+            return Err(error);
+        }
+    };
+
+    let ready = wait_for_health(&base_url, std::time::Duration::from_secs(30)).await;
+    match ready {
+        Ok(()) => {
+            let mut st = state.lock().unwrap();
+            if !st.starting
+                || st.start_attempt != attempt
+                || st.child.as_ref().map(Child::id) != Some(pid)
+            {
+                if st.child.as_ref().map(Child::id) == Some(pid) {
+                    if let Some(mut child) = st.child.take() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+                return Err("Server startup was cancelled before the backend became ready.".into());
+            }
+            st.finish_start(attempt);
+            st.restart_count = 0;
+            push_log(format!(
+                "[{}] Server is ready at {} (pid {}).",
+                chrono::Local::now().format("%H:%M:%S"),
+                base_url,
+                pid
+            ));
+            Ok(())
+        }
+        Err(error) => {
+            let mut st = state.lock().unwrap();
+            if st.child.as_ref().map(Child::id) == Some(pid) {
+                if let Some(mut child) = st.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            let is_current_attempt = st.finish_start(attempt);
+            if !is_current_attempt {
+                return Err(error);
+            }
+            push_log(format!(
+                "[{}] Server failed readiness check: {}",
+                chrono::Local::now().format("%H:%M:%S"),
+                error
+            ));
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
-fn start_server(
+async fn start_server(
     app: AppHandle,
     state: tauri::State<'_, Arc<Mutex<ServerState>>>,
 ) -> Result<(), String> {
-    do_start(&app, &state)
+    let state = Arc::clone(state.inner());
+    do_start(&app, &state, None).await
 }
 
 #[tauri::command]
-fn stop_server(state: tauri::State<'_, Arc<Mutex<ServerState>>>) -> Result<(), String> {
-    do_stop(&state)
+async fn stop_server(state: tauri::State<'_, Arc<Mutex<ServerState>>>) -> Result<(), String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || do_stop(&state))
+        .await
+        .map_err(|error| format!("Server stop worker failed: {error}"))?
+        .map(|_| ())
+}
+
+async fn do_restart(app: &AppHandle, state: &Arc<Mutex<ServerState>>) -> Result<(), String> {
+    let generation = tauri::async_runtime::spawn_blocking({
+        let state = Arc::clone(&state);
+        move || do_stop(&state)
+    })
+    .await
+    .map_err(|error| format!("Server stop worker failed: {error}"))??;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    do_start(app, state, Some(generation)).await
 }
 
 #[tauri::command]
-fn restart_server(
+async fn restart_server(
     app: AppHandle,
     state: tauri::State<'_, Arc<Mutex<ServerState>>>,
 ) -> Result<(), String> {
-    let _ = do_stop(&state);
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    do_start(&app, &state)
+    do_restart(&app, state.inner()).await
 }
 
 #[cfg(test)]
@@ -997,7 +1197,7 @@ mod tests {
 
         let candidates = vec![
             install_root.join("_up_").join("server"), // exe-relative, first
-            cwd_server.clone(),                        // cwd-relative, second
+            cwd_server.clone(),                       // cwd-relative, second
         ];
         assert_eq!(resolve_server_dir(&candidates), bundled);
     }
@@ -1026,38 +1226,275 @@ mod tests {
         use std::net::TcpListener;
         let _busy = TcpListener::bind("127.0.0.1:45998").unwrap();
         let picked = pick_free_port("127.0.0.1", 45998).unwrap();
-        assert!(picked >= 45999, "expected a port above the busy one, got {}", picked);
+        assert!(
+            picked >= 45999,
+            "expected a port above the busy one, got {}",
+            picked
+        );
+    }
+
+    #[test]
+    fn resolves_bundled_python_and_node_runtime_paths() {
+        let server = PathBuf::from("resources").join("server");
+
+        assert_eq!(
+            bundled_python_path(&server),
+            server.join("runtime").join("python").join("python.exe")
+        );
+        assert_eq!(
+            bundled_node_path(&server),
+            server.join("runtime").join("node").join("node.exe")
+        );
+    }
+
+    #[test]
+    fn missing_bundled_runtime_error_names_the_runtime_and_path() {
+        let missing = std::env::temp_dir()
+            .join(format!("duckbridge-missing-python-{}", std::process::id()))
+            .join("python.exe");
+        let error = require_runtime_file(&missing, "Python runtime").unwrap_err();
+
+        assert!(error.contains("Python runtime"));
+        assert!(error.contains(&missing.display().to_string()));
+    }
+
+    #[tokio::test]
+    async fn waits_for_health_endpoint_before_reporting_ready() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = socket.read(&mut request);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+        });
+        wait_for_health(&format!("http://{address}"), Duration::from_secs(2))
+            .await
+            .unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn health_wait_reaches_a_server_bound_to_all_interfaces() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        let result = wait_for_health(
+            &format!("http://0.0.0.0:{port}"),
+            std::time::Duration::from_millis(300),
+        )
+        .await;
+        server.abort();
+        assert!(
+            result.is_ok(),
+            "wildcard bind should be probed via loopback: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_wait_bypasses_system_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Isolate environment changes from parallel tests and reqwest's proxy cache.
+        if std::env::var_os("DUCKBRIDGE_PROXY_REGRESSION_CHILD").is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::health_wait_bypasses_system_proxy",
+                    "--nocapture",
+                ])
+                .env("DUCKBRIDGE_PROXY_REGRESSION_CHILD", "1")
+                .env("HTTP_PROXY", "http://127.0.0.1:1")
+                .env("http_proxy", "http://127.0.0.1:1")
+                .env("HTTPS_PROXY", "http://127.0.0.1:1")
+                .env("https_proxy", "http://127.0.0.1:1")
+                .env("ALL_PROXY", "http://127.0.0.1:1")
+                .env("all_proxy", "http://127.0.0.1:1")
+                .env("NO_PROXY", "")
+                .env("no_proxy", "")
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "local readiness must bypass system proxies"
+            );
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        let result = wait_for_health(
+            &format!("http://{address}"),
+            std::time::Duration::from_millis(300),
+        )
+        .await;
+        server.abort();
+        assert!(
+            result.is_ok(),
+            "proxy must not intercept local readiness: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_wait_returns_error_when_endpoint_never_becomes_ready() {
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let error = wait_for_health(&format!("http://{address}"), Duration::from_millis(100))
+            .await
+            .unwrap_err();
+
+        assert!(error.contains("health"));
+    }
+
+    #[test]
+    fn cancelled_start_cannot_persist_another_port() {
+        let path = std::env::temp_dir().join(format!(
+            "duckbridge-stale-settings-{}.json",
+            std::process::id()
+        ));
+        fs::write(&path, r#"{"port":8765}"#).unwrap();
+        let mut state = ServerState::default();
+        let old_attempt = state.begin_start();
+        state.cancel_start();
+        let current_attempt = state.begin_start();
+
+        let result = state.with_current_start(old_attempt, |_| {
+            fs::write(&path, r#"{"port":8766}"#).map_err(|error| error.to_string())
+        });
+        let persisted = fs::read_to_string(&path).unwrap();
+        assert!(
+            result.is_err(),
+            "cancelled workers must not persist settings"
+        );
+        assert_eq!(persisted, r#"{"port":8765}"#);
+        state
+            .with_current_start(current_attempt, |_| {
+                fs::write(&path, r#"{"port":8767}"#).map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"port":8767}"#);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn stop_cancels_a_pending_restart() {
+        let mut state = ServerState::default();
+        state.cancel_start();
+        let restart_generation = state.start_attempt;
+        // A later Stop invalidates the pending restart before its delay ends.
+        state.cancel_start();
+        state.explicitly_stopped = true;
+
+        assert!(state.begin_start_if_current(restart_generation).is_err());
+        assert!(!state.starting);
+        assert!(state.explicitly_stopped);
+
+        let current_generation = state.start_attempt;
+        let attempt = state.begin_start_if_current(current_generation).unwrap();
+        assert!(state.starting);
+        assert!(!state.explicitly_stopped);
+        assert!(state.finish_start(attempt));
+    }
+
+    #[test]
+    fn cancelled_start_cannot_overwrite_a_new_start() {
+        let mut state = ServerState::default();
+        let old_attempt = state.begin_start();
+        state.cancel_start();
+        let new_attempt = state.begin_start();
+
+        assert_ne!(old_attempt, new_attempt);
+        assert!(!state.finish_start(old_attempt));
+        assert!(state.starting);
+        assert!(state.finish_start(new_attempt));
+        assert!(!state.starting);
     }
 }
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.unminimize(); let _ = w.set_focus(); }
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
         }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--autostart"]),
+        ))
         .manage(Arc::new(Mutex::new(ServerState {
             child: None,
-            logs: vec![],
+            starting: false,
             explicitly_stopped: false,
             restart_count: 0,
             last_restart: None,
+            start_attempt: 0,
         })))
         .invoke_handler(tauri::generate_handler![
-            get_settings, save_settings_cmd, server_status, get_logs, clear_logs, test_proxy, start_server, stop_server, restart_server, server_dir_info
+            get_settings,
+            save_settings_cmd,
+            server_status,
+            get_logs,
+            clear_logs,
+            test_proxy,
+            start_server,
+            stop_server,
+            restart_server,
+            server_dir_info
         ])
         .setup(|app| {
             let open_item = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
             let start_item = MenuItem::with_id(app, "start", "Start server", true, None::<&str>)?;
-            let restart_item = MenuItem::with_id(app, "restart", "Restart server", true, None::<&str>)?;
+            let restart_item =
+                MenuItem::with_id(app, "restart", "Restart server", true, None::<&str>)?;
             let stop_item = MenuItem::with_id(app, "stop", "Stop server", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &start_item, &restart_item, &stop_item, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &open_item,
+                    &start_item,
+                    &restart_item,
+                    &stop_item,
+                    &quit_item,
+                ],
+            )?;
 
             let tray_icon = tauri::include_image!("icons/icon.png");
             let _tray = TrayIconBuilder::new()
@@ -1066,21 +1503,44 @@ fn main() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => { if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.unminimize(); let _ = w.set_focus(); } }
-                    "start" => { let st = app.state::<Arc<Mutex<ServerState>>>(); let _ = do_start(app, &st); }
+                    "open" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "start" => {
+                        let st = app.state::<Arc<Mutex<ServerState>>>();
+                        spawn_background_start(app.clone(), Arc::clone(st.inner()));
+                    }
                     "restart" => {
                         let st = app.state::<Arc<Mutex<ServerState>>>();
-                        let _ = do_stop(&st);
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                        let _ = do_start(app, &st);
+                        spawn_background_restart(app.clone(), Arc::clone(st.inner()));
                     }
-                    "stop" => { let st = app.state::<Arc<Mutex<ServerState>>>(); let _ = do_stop(&st); }
-                    "quit" => { let st = app.state::<Arc<Mutex<ServerState>>>(); let _ = do_stop(&st); app.exit(0); }
+                    "stop" => {
+                        let st = app.state::<Arc<Mutex<ServerState>>>();
+                        let _ = do_stop(&st);
+                    }
+                    "quit" => {
+                        let st = app.state::<Arc<Mutex<ServerState>>>();
+                        let _ = do_stop(&st);
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                        if let Some(w) = tray.app_handle().get_webview_window("main") { let _ = w.show(); let _ = w.unminimize(); let _ = w.set_focus(); }
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(w) = tray.app_handle().get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
                     }
                 })
                 .build(app)?;

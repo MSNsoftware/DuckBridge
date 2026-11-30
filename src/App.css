@@ -158,6 +158,8 @@ pre.code { direction: ltr; text-align: left; unicode-bidi: plaintext; white-spac
 .dot { width: 8px; height: 8px; border-radius: 9999px; flex: none; }
 .dot.on { background: var(--ok); }
 .dot.off { background: var(--bad); }
+.dot.pending { background: var(--warn); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .35; } }
 
 .statgrid { display: grid; grid-template-columns: 1.4fr 1fr 1fr 1fr; gap: 8px; margin-top: 16px; }
 .stat { background: var(--surface2); border-radius: 12px; padding: 12px 14px; display: grid; gap: 2px; min-width: 0; }

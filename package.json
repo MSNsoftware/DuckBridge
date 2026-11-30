@@ -1,12 +1,14 @@
 {
   "name": "duckbridge-desktop",
   "private": true,
-  "version": "0.1.7",
+  "version": "0.1.8",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "dev:control": "node dev-control/server.mjs",
     "build": "tsc && vite build",
+    "prepare:windows-runtime": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-windows-runtime.ps1",
+    "test": "node --test scripts/*.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

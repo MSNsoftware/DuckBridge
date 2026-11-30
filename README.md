@@ -5,7 +5,7 @@
 ### دروازه‌ی محلی Duck.ai با رابط کاربری دسکتاپ و API استاندارد سازگار با OpenAI
 ### Local Duck.ai Desktop Gateway & OpenAI-Compatible API
 
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-2563eb?style=for-the-badge&logo=windows&logoColor=white)](#-پشتیبانی-از-سیستم‌عامل)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-2563eb?style=for-the-badge&logo=windows&logoColor=white)](#-شروع-سریع-و-نصب)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?style=for-the-badge&logo=tauri&logoColor=white)](https://tauri.app/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=black)](https://react.dev/)
 [![Python](https://img.shields.io/badge/Python-FastAPI-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -37,7 +37,7 @@
 
 ## 🦆 معرفی
 
-**DuckBridge** یک نرم‌افزار دسکتاپ مدرن، سبک و با کارایی بالا برای **Windows** و **Linux** است که به عنوان یک پل محلی (Local Gateway) میان کلاینت‌های هوش مصنوعی و سرویس [Duck.ai](https://duck.ai) عمل می‌کند.
+**DuckBridge** یک نرم‌افزار دسکتاپ برای **Windows x64** است که به عنوان یک پل محلی (Local Gateway) میان کلاینت‌های هوش مصنوعی و سرویس [Duck.ai](https://duck.ai) عمل می‌کند. از نسخهٔ `0.1.8` بسته‌های انتشار برای ویندوز ساخته می‌شوند.
 
 این برنامه ابزارهای توسعه، کلاینت‌های هوش مصنوعی و ویرایشگرهای کد را قادر می‌سازد تا بدون نیاز به پرداخت هزینه‌های گزاف API، مستقیماً از جدیدترین مدل‌های رایگان Duck.ai (نظیر GPT-6 Luna, Claude 3.5/4.5 Haiku, Mistral Small و غیره) با قالب استاندارد **OpenAI Chat Completions** استفاده کنند.
 
@@ -109,8 +109,14 @@
 
 از صفحه‌ی [آخرین انتشارها (GitHub Releases)](https://github.com/MSNsoftware/DuckBridge/releases/latest) بسته‌ی مناسب با سیستم‌عامل خود را دریافت کنید:
 
-- **Windows:** فایل نصبی خودکار `.exe` (NSIS) یا بسته‌ی شرکتی `.msi`
-- **Linux:** بسته‌ی پرتابل `.AppImage` یا فایل نصبی توزیع‌های دبیان/اوبونتو `.deb`
+- **Windows x64:** فایل نصبی `.exe` (NSIS، پیشنهادی) یا بستهٔ `.msi`.
+- نصب‌کننده شامل Python، کتابخانه‌های پایتون، Node.js، `jsdom` و نصب‌کنندهٔ آفلاین WebView2 است؛ نصب جداگانهٔ آن‌ها لازم نیست.
+
+### به‌روزرسانی نصب قبلی
+
+1. از منوی آیکون DuckBridge کنار ساعت ویندوز، **Quit** را بزنید تا برنامه و سرور بسته شوند.
+2. اگر قبلاً با فایل `.exe` نصب کرده‌اید، فایل `DuckBridge_0.1.8_x64-setup.exe` را اجرا کنید. برای نصب قبلی با `.msi`، فایل MSI نسخهٔ جدید را اجرا کنید.
+3. مسیر نصب قبلی را نگه دارید و گزینهٔ ارتقا/حذف نسخهٔ قبلی را، اگر ست‌آپ نمایش داد، تأیید کنید. نیازی به حذف دستی برنامه نیست؛ ست‌آپ نسخهٔ قبلی را جایگزین می‌کند و تنظیمات برنامه حفظ می‌شوند.
 
 ### ۲. اجرا و اتصال
 
@@ -130,7 +136,7 @@ http://127.0.0.1:8765/v1
 
 <div dir="rtl">
 
-> **نکته:** DuckBridge برای حل چالش امنیتی ضدبات داک‌داک‌گو در پس‌زمینه از محیط سبک Node.js استفاده می‌کند. اطمینان حاصل کنید که Node.js نسخه ۱۸ به بالا روی سیستم شما نصب است.
+> **نکته:** نصب برنامه به دانلود Python یا Node.js نیاز ندارد. استفاده از مدل‌های Duck.ai همچنان به اینترنت نیاز دارد. وجود نصب‌کنندهٔ آفلاین WebView2 حدود ۱۲۷ مگابایت به اندازهٔ بسته اضافه می‌کند.
 
 ---
 
@@ -239,8 +245,9 @@ print("Image URL:", image_resp.data[0].url)
 
 1. **ابزارهای مورد نیاز:**
    - Git
-   - Node.js (نسخه ۱۸ یا بالاتر)
-   - Python 3.11 یا بالاتر
+   - Windows x64 و ابزارهای ساخت C++ ویژوال استودیو
+   - Node.js 24 LTS
+   - Python 3.13 همراه pip، فقط روی سیستم سازنده
    - Rust و ابزار Cargo (آخرین نسخه با پشتیبانی از Tauri v2)
 
 2. **دستورات ساخت و اجرا:**
@@ -255,14 +262,15 @@ git clone https://github.com/MSNsoftware/DuckBridge.git
 cd DuckBridge
 
 # نصب وابستگی‌های رابط و سرور
-npm install
-npm --prefix server install
+npm ci
+npm --prefix server ci
 pip install -r server/requirements.txt
 
 # اجرای محیط توسعه
 npm run tauri dev
 
 # کامپایل نسخه‌ی نهایی نصبی (Release Build)
+npm run prepare:windows-runtime
 npm run tauri build
 ```
 
@@ -272,6 +280,8 @@ npm run tauri build
 
 فایل‌های خروجی کامپایل‌شده در مسیر زیر قرار می‌گیرند:
 `src-tauri/target/release/bundle/`
+
+دستور آماده‌سازی، Python `3.13.17` و Node.js `24.22.3` و وابستگی‌های سرور را برای قرار گرفتن داخل ست‌آپ دریافت و بررسی می‌کند. ساخت نسخهٔ امضاشده برای به‌روزرسانی خودکار در GitHub Actions با کلیدهای انتشار مخزن انجام می‌شود.
 
 ---
 
@@ -327,7 +337,7 @@ npm run tauri build
 
 ## 🦆 Overview
 
-**DuckBridge** is a modern, lightweight, high-performance desktop application for **Windows** and **Linux** that serves as a zero-configuration local API gateway translating OpenAI-compatible API calls directly to [Duck.ai](https://duck.ai).
+**DuckBridge** is a desktop application for **Windows x64** that serves as a local API gateway translating OpenAI-compatible API calls directly to [Duck.ai](https://duck.ai). Starting with `0.1.8`, release installers target Windows.
 
 It allows AI development tools, coding assistants, and local clients to connect to Duck.ai's free state-of-the-art models (such as GPT-6 Luna, Claude 3.5/4.5 Haiku, Mistral Small, etc.) through the standard **OpenAI Chat Completions** interface without requiring external paid API keys.
 
@@ -387,8 +397,14 @@ It allows AI development tools, coding assistants, and local clients to connect 
 
 ### 1. Download
 Download the latest prebuilt package from the [GitHub Releases](https://github.com/MSNsoftware/DuckBridge/releases/latest) page:
-- **Windows:** `.exe` (NSIS Installer) or `.msi`
-- **Linux:** `.AppImage` (portable) or `.deb`
+- **Windows x64:** `.exe` (NSIS, recommended) or `.msi`.
+- Python, Python packages, Node.js, `jsdom`, and the offline WebView2 installer are included. End users need no separate runtime installation.
+
+### Upgrade an existing installation
+
+1. Choose **Quit** from DuckBridge's Windows tray menu to close the app and its server.
+2. For an existing EXE installation, run `DuckBridge_0.1.8_x64-setup.exe`. For an existing MSI installation, use the new MSI.
+3. Keep the existing install location and confirm upgrading/removing the older version if prompted. The installer replaces it and preserves app settings; manual uninstallation is unnecessary.
 
 ### 2. Run and Connect
 1. Launch **DuckBridge**.
@@ -399,7 +415,7 @@ Download the latest prebuilt package from the [GitHub Releases](https://github.c
 http://127.0.0.1:8765/v1
 ```
 
-> **Requirement:** DuckBridge requires Node.js (version 18 or newer) on your system to evaluate Duck.ai's anti-bot challenges.
+> **Note:** Installation needs no Python or Node.js downloads. Duck.ai model requests still need internet access. Bundling the offline WebView2 installer adds approximately 127 MB to the download.
 
 ---
 
@@ -459,22 +475,27 @@ Base Endpoint: `http://127.0.0.1:8765`
 
 ## 🛠️ Build from Source
 
+Use Windows x64 with Visual Studio C++ Build Tools, Rust, Node.js 24 LTS, and a build-time Python 3.13 installation with pip.
+
 ```bash
 # Clone the repository
 git clone https://github.com/MSNsoftware/DuckBridge.git
 cd DuckBridge
 
 # Install frontend and backend dependencies
-npm install
-npm --prefix server install
+npm ci
+npm --prefix server ci
 pip install -r server/requirements.txt
 
 # Run in development mode
 npm run tauri dev
 
 # Build production installers
+npm run prepare:windows-runtime
 npm run tauri build
 ```
+
+Runtime preparation downloads and validates embedded Python `3.13.17`, Node.js `24.22.3`, and the server dependencies. Installers are written to `src-tauri/target/release/bundle/`. GitHub Actions builds signed updater artifacts using the repository's release secrets.
 
 ---
 
