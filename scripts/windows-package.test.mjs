@@ -42,5 +42,5 @@ test("active app manifests use version 0.1.8", () => {
   assert.equal(lockJson.packages[""].version, "0.1.8");
   assert.equal(tauri.version, "0.1.8");
   assert.match(cargoToml, /^version = "0\.1\.8"$/m);
-  assert.match(cargoLock, /\[\[package\]\]\nname = "duckbridge-desktop"\nversion = "0\.1\.8"/);
+  assert.match(cargoLock, /\[\[package\]\]\r?\nname = "duckbridge-desktop"\r?\nversion = "0\.1\.8"/);
 });
